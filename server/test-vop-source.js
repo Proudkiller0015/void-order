@@ -1,7 +1,7 @@
 // Checks the readers for the Void Order Prison's pages: node test-vop-source.js. The fixtures are made up in the
 // site's markup (the repo is public).
 import { readFileSync } from 'node:fs';
-import { parseBountyBoard } from './src/vop-source.js';
+import { outFor, parseApiInmates, parseBountyBoard } from './src/vop-source.js';
 
 let failed = 0;
 let passed = 0;
@@ -34,6 +34,34 @@ check(two.threat === 'HIGH' && two.tags.length === 0 && two.member === 100102, '
 const changed = parseBountyBoard(page.replaceAll('card-barcode', 'barcode'));
 check(!changed.ok && changed.problems.length === 2, 'a changed page gives problems, not errors', changed.problems);
 check(!parseBountyBoard('').ok && !parseBountyBoard(null).ok, 'an empty page is not ok');
+
+// The API's escaped inmates (action=inmates&status=escaped), read into the same shape. Made-up data.
+const now = Date.parse('2026-11-24T12:00:00Z');
+const api = parseApiInmates(
+	{
+		data: [
+			{ id: 501, barcode: 'VOP-000501', name: 'Runner &amp; Two', status: 'escaped', threat_level: 'medium', bc_id: '100202', tags: ['casino-debt'], escaped_at: '2026-09-20 10:00:00', bounty_value: 165000 },
+			{ id: 502, barcode: 'VOP-000502', name: 'No Number', status: 'escaped', threat_level: 'low', bc_id: '', tags: [], escaped_at: '2026-11-24 07:00:00', bounty_value: 0 },
+			{ id: 503, barcode: 'bad', name: 'Broken' },
+		],
+		page: 2,
+		per_page: 50,
+		total: 115,
+	},
+	now,
+);
+const [r1, r2] = api.inmates;
+check(api.inmates.length === 2 && api.problems.length === 1 && !api.ok, 'the API list reads, a record without a prison number is skipped and said', api.problems);
+check(
+	r1.id === 501 && r1.code === 'VOP-000501' && r1.member === 100202 && r1.name === 'Runner & Two' && r1.threat === 'MEDIUM' && r1.bounty === 165000 &&
+		r1.escapedFor === '2 MO, 5 DAYS' && r1.tags.join() === 'Casino Debt' && r1.status === 'escaped' && r1.url === 'https://vo-p.com/inmate.php?id=501',
+	'an API inmate: file, prison number, member number, threat, bounty, time out, tags as the site shows them',
+	r1,
+);
+check(r2.member === null && r2.bounty === 0 && r2.escapedFor === '5 HOURS', 'no member number is null; hours out', r2);
+check(api.page.n === 2 && api.page.of === 3 && api.total === 115, 'its page and total from the API', [api.page, api.total]);
+check(!parseApiInmates({ nope: 1 }).ok && !parseApiInmates(null).ok, 'something that is not the API list is refused');
+check(outFor('2026-11-24 11:48:00', now) === '12 MIN' && outFor('2026-11-23 12:00:00', now) === '1 DAY' && outFor('nope', now) === '', 'time out, as the site writes it');
 
 console.log(`\n${passed} ok, ${failed} failed`);
 process.exit(failed ? 1 : 0);

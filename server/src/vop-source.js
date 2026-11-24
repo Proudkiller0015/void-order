@@ -1,5 +1,6 @@
-// Everything the server reads from the Void Order Prison's site (vo-p.com) goes through here, so that when the site
-// offers an API, only this file changes. Today it reads the public pages.
+// Everything the server reads from the Void Order Prison's site (vo-p.com) goes through here. The bounty board comes
+// from the site's public API (https://vo-p.com/api-docs: read-only, no key), with the page itself as the fallback if the
+// API can't be read; the hunting board has no API and is read from its page.
 //
 // What the rest of the server sees:
 //   fetchHunting(page) → { ok, problems, contracts, wanted, debtors, totals, page, pages }
@@ -16,6 +17,8 @@ import { HUNT_BOARD_URL, decodeEntities, huntBoardPages, parseHuntBoard } from '
 
 /** The prison's registry: the escaped inmates, highest bounty first. */
 export const BOUNTY_BOARD_URL = 'https://vo-p.com/index.php?status=escaped&sort=bounty';
+/** The prison's public API (read-only actions need no key). */
+export const VOP_API = 'https://vo-p.com/api.php';
 
 /** How the server introduces itself to the site. */
 const AGENT = 'VoidOrderAddon/1.0';
@@ -116,13 +119,98 @@ export function parseBountyBoard(html, base = BOUNTY_BOARD_URL) {
 }
 
 /**
- * One page of the bounty board (the escaped inmates, highest bounty first).
+ * How long ago, as the site writes it ("2 MO, 4 DAYS", "3 DAYS", "5 HOURS", "12 MIN"), from the API's time (UTC,
+ * "2026-11-24 05:57:58").
+ */
+export function outFor(at, now = Date.now()) {
+	const t = Date.parse(`${String(at || '').replace(' ', 'T')}Z`);
+	if (!Number.isFinite(t)) {
+		return '';
+	}
+	const mins = Math.max(0, Math.floor((now - t) / 60000));
+	const days = Math.floor(mins / 1440);
+	const n = (/** @type {number} */ v, /** @type {string} */ one, /** @type {string} */ many) => `${v} ${v === 1 ? one : many}`;
+	if (days >= 30) {
+		const rest = days % 30;
+		return `${Math.floor(days / 30)} MO${rest ? `, ${n(rest, 'DAY', 'DAYS')}` : ''}`;
+	}
+	if (days) {
+		return n(days, 'DAY', 'DAYS');
+	}
+	return mins >= 60 ? n(Math.floor(mins / 60), 'HOUR', 'HOURS') : `${mins} MIN`;
+}
+
+/**
+ * One page of the API's escaped inmates (action=inmates&status=escaped), in the bounty board's shape. Never throws.
+ * @param {any} json
+ * @param {number} [now]
+ */
+export function parseApiInmates(json, now = Date.now()) {
+	const problems = [];
+	const inmates = [];
+	const list = json && Array.isArray(json.data) ? json.data : null;
+	if (!list) {
+		return { ok: false, problems: ["not the API's inmate list"], inmates, page: null, total: null };
+	}
+	for (const x of list) {
+		const code = typeof x.barcode === 'string' && /^VOP-\d+$/.test(x.barcode) ? x.barcode : '';
+		const name = decodeEntities(String(x.name ?? '')).trim();
+		if (!code || !name) {
+			problems.push(`an inmate without ${!code ? 'a prison number' : 'a name'}`);
+			continue;
+		}
+		const id = Number(x.id) || null;
+		inmates.push({
+			id,
+			code,
+			member: Number(x.bc_id) || null,
+			name,
+			threat: String(x.threat_level || '').toUpperCase(),
+			bounty: Number.isFinite(Number(x.bounty_value)) ? Number(x.bounty_value) : null,
+			escapedFor: outFor(x.escaped_at, now),
+			// (the API's tags are slugs, "casino-debt": written as the site shows them, "Casino Debt")
+			tags: Array.isArray(x.tags)
+				? x.tags
+						.map((t) => decodeEntities(String(t)).trim().replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()))
+						.filter(Boolean)
+				: [],
+			status: String(x.status || ''),
+			url: id ? `https://vo-p.com/inmate.php?id=${id}` : null,
+		});
+	}
+	const per = Number(json.per_page) || list.length || 1;
+	const total = Number.isFinite(Number(json.total)) ? Number(json.total) : null;
+	return {
+		ok: !problems.length,
+		problems,
+		inmates,
+		page: { n: Number(json.page) || 1, of: total === null ? 1 : Math.max(1, Math.ceil(total / per)) },
+		total,
+	};
+}
+
+/**
+ * One page of the bounty board (the escaped inmates): from the prison's API, or its page if the API can't be read.
  * @param {number} n the page (1 first)
- * @param {string} [base] the list's address (a test server points elsewhere)
+ * @param {string} [base] the list's address (a test server points elsewhere: then only its page is read)
  */
 export async function fetchBounties(n = 1, base = BOUNTY_BOARD_URL) {
-	const url = n > 1 ? `${base}&page=${n}` : base;
 	const problems = [];
+	if (base === BOUNTY_BOARD_URL) {
+		const raw = await page(`${VOP_API}?action=inmates&status=escaped&page=${n}`, problems);
+		if (raw) {
+			try {
+				const board = parseApiInmates(JSON.parse(raw));
+				if (board.inmates.length || board.total === 0) {
+					return board;
+				}
+				problems.push(...board.problems);
+			} catch (e) {
+				problems.push(`API answer unreadable: ${String(e)}`);
+			}
+		}
+	}
+	const url = n > 1 ? `${base}&page=${n}` : base;
 	const html = await page(url, problems);
 	return html ? parseBountyBoard(html, base) : { ok: false, problems, inmates: [], page: null, total: null };
 }
