@@ -19,6 +19,12 @@ import { HUNT_BOARD_URL, decodeEntities, huntBoardPages, parseHuntBoard } from '
 export const BOUNTY_BOARD_URL = 'https://vo-p.com/index.php?status=escaped&sort=bounty';
 /** The prison's public API (read-only actions need no key). */
 export const VOP_API = 'https://vo-p.com/api.php';
+/**
+ * The prison's board for the Order (action=order_bounty_board): every escaped inmate and every active contract,
+ * player-posted and Void Order-applied, with who claimed what. It takes the Order's key (X-Order-Api-Key), kept as the
+ * server's VOP_ORDER_KEY secret: never in the add-on, which players can read.
+ */
+export const ORDER_BOARD_URL = `${VOP_API}?action=order_bounty_board`;
 
 /** How the server introduces itself to the site. */
 const AGENT = 'VoidOrderAddon/1.0';
@@ -213,4 +219,118 @@ export async function fetchBounties(n = 1, base = BOUNTY_BOARD_URL) {
 	const url = n > 1 ? `${base}&page=${n}` : base;
 	const html = await page(url, problems);
 	return html ? parseBountyBoard(html, base) : { ok: false, problems, inmates: [], page: null, total: null };
+}
+
+/** A text field from the prison's board, trimmed and cut to a sane length (the board is kept in storage). */
+const short = (/** @type {any} */ v, /** @type {number} */ max = 300) => {
+	const t = decodeEntities(String(v ?? '')).replace(/\s+/g, ' ').trim();
+	return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+};
+const num = (/** @type {any} */ v) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
+const member = (/** @type {any} */ v) => Number(v) || null;
+
+/**
+ * The prison's board for the Order, read into plain data. Never throws.
+ *   escaped: [{ code, name, member, bounty, bountyBase, threat, tags, escapedFor, info, sentence, releaseDate, claimed,
+ *     claimedAt, claimedBy, claimedByMember, url }]
+ *   contracts: [{ code, poster, posterMember, target, targetMember, amount, amountBase, tauntBonus, reason, source,
+ *     status, claimed, claimedBy, claimedByMember, created, expires }] (source: "player" or what the prison calls a
+ *     Void Order-applied one)
+ * @param {any} json
+ * @param {number} [now]
+ */
+export function parseOrderBoard(json, now = Date.now()) {
+	const problems = [];
+	if (!json || typeof json !== 'object' || !Array.isArray(json.escaped) || !Array.isArray(json.contracts)) {
+		return { ok: false, problems: ["not the prison's Order board"], escaped: [], contracts: [], counts: null, generatedAt: '' };
+	}
+	const escaped = [];
+	for (const x of json.escaped) {
+		const code = typeof x.barcode === 'string' && /^VOP-\d+$/.test(x.barcode) ? x.barcode : '';
+		const name = short(x.name, 80);
+		if (!code || !name) {
+			problems.push(`an escaped inmate without ${!code ? 'a prison number' : 'a name'}`);
+			continue;
+		}
+		escaped.push({
+			code,
+			name,
+			member: member(x.bc_id),
+			bounty: num(x.bounty_value),
+			bountyBase: num(x.bounty_value_base),
+			threat: String(x.threat_level || '').toUpperCase(),
+			tags: Array.isArray(x.tags)
+				? x.tags.map((t) => short(t, 40).replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())).filter(Boolean).slice(0, 8)
+				: [],
+			escapedFor: outFor(x.escaped_at, now),
+			info: short(x.info),
+			sentence: short(x.sentence, 120),
+			releaseDate: short(x.release_date, 40),
+			claimed: !!x.claimed,
+			claimedAt: short(x.claimed_at, 40),
+			claimedBy: short(x.claimed_by_hunter, 80),
+			claimedByMember: member(x.claimed_by_bc_id),
+			url: null,
+		});
+	}
+	const contracts = [];
+	for (const x of json.contracts) {
+		const code = short(x.code, 40);
+		const target = short(x.target_name, 80);
+		if (!code || !target) {
+			problems.push(`a contract without ${!code ? 'a code' : 'a target'}`);
+			continue;
+		}
+		contracts.push({
+			code,
+			poster: short(x.poster_name, 80),
+			posterMember: member(x.poster_bc_id),
+			target,
+			targetMember: member(x.target_bc_id),
+			amount: num(x.amount),
+			amountBase: num(x.amount_base),
+			tauntBonus: num(x.taunt_bonus),
+			reason: short(x.reason),
+			source: short(x.source, 40).toLowerCase(),
+			status: short(x.status, 40).toLowerCase(),
+			claimed: !!x.claimed,
+			claimedBy: short(x.claimed_by_hunter, 80),
+			claimedByMember: member(x.claimed_by_bc_id),
+			created: short(x.created_at, 40),
+			expires: short(x.expires_at, 40),
+		});
+	}
+	const counts = json.counts && typeof json.counts === 'object' ? { escaped: num(json.counts.escaped), contracts: num(json.counts.contracts) } : null;
+	return { ok: !problems.length, problems, escaped, contracts, counts, generatedAt: short(json.generated_at, 40) };
+}
+
+/**
+ * The prison's board for the Order, with the Order's key. `etag` from the last read: if nothing changed the prison
+ * answers 304 and this gives { ok: true, same: true }. Never throws.
+ * @param {string} key
+ * @param {string} [etag]
+ * @param {string} [url] (a test server points elsewhere)
+ */
+export async function fetchOrderBoard(key, etag = '', url = ORDER_BOARD_URL) {
+	if (!key) {
+		return { ok: false, problems: ['no key'], same: false };
+	}
+	try {
+		/** @type {Record<string, string>} */
+		const headers = { 'User-Agent': AGENT, 'X-Order-Api-Key': key };
+		if (etag) {
+			headers['If-None-Match'] = etag;
+		}
+		const res = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
+		if (res.status === 304) {
+			return { ok: true, same: true, problems: [] };
+		}
+		if (!res.ok) {
+			return { ok: false, same: false, problems: [`HTTP ${res.status}`] };
+		}
+		const board = parseOrderBoard(await res.json());
+		return { ...board, ok: board.escaped.length > 0 || board.contracts.length > 0 || board.ok, same: false, etag: res.headers.get('ETag') || '' };
+	} catch (e) {
+		return { ok: false, same: false, problems: [`fetch failed: ${String(e)}`] };
+	}
 }

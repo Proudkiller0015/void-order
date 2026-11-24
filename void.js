@@ -11,7 +11,7 @@
 	if (w.VoidOrder) {
 		return;
 	}
-	const VERSION = '2.0.0-beta.2.25';
+	const VERSION = '2.0.0-beta.2.26';
 	/** The Order's server (a test page sets VoidOrderServer before loading this). */
 	const SERVER = w.VoidOrderServer || 'wss://void-order.slimebeep-relay.workers.dev/ws';
 	/** Where the add-on's pictures are (a test page sets VoidOrderAssets). */
@@ -1907,7 +1907,14 @@
 		if (contract) {
 			return { id: contract.code, text: `Bounty: ${credits(contract)}` };
 		}
-		const escaped = (huntBoard.escaped || []).find((/** @type {any} */ x) => x.member === n && !huntHidden(`vop:${x.code}`));
+		// (members: the prison's own board, with every contract on them, VO-applied ones too; claimed ones are taken)
+		const prisonContract = ((huntBoard.prison && huntBoard.prison.contracts) || []).find(
+			(/** @type {any} */ x) => x.targetMember === n && !x.claimed && !huntHidden(`vopc:${x.code}`),
+		);
+		if (prisonContract && mayTouch(C)) {
+			return { id: `vopc:${prisonContract.code}`, text: `Contract: L$ ${(prisonContract.amount || 0).toLocaleString('en-US')}` };
+		}
+		const escaped = escapedList().find((/** @type {any} */ x) => x.member === n && !x.claimed && !huntHidden(`vop:${x.code}`));
 		const order = (huntBoard.order || []).find((/** @type {any} */ x) => x.member === n && !huntHidden(x.key));
 		if ((!escaped && !order) || !mayTouch(C)) {
 			return null;
@@ -2085,6 +2092,7 @@
 				body.append(row);
 			}
 		}
+		drawPrisonContracts(body, q);
 		drawEscaped(body, q);
 		drawOrderBounties(body, q);
 	}
@@ -2095,16 +2103,35 @@
 	}
 	/** Which bounties of a list you see: the hierarchy's top sees the hidden ones too, marked. */
 	const huntShown = (/** @type {string} */ key) => !huntHidden(key) || (isMember() && isTop(state.me));
+	/**
+	 * The escaped inmates: for members, the prison's own board for the Order (who claimed whom), with the public list's
+	 * file links and sightings; for everyone else the public list.
+	 */
+	function escapedList() {
+		const open = huntBoard.escaped || [];
+		if (!huntBoard.prison) {
+			return open;
+		}
+		const byCode = new Map(open.map((/** @type {any} */ x) => [x.code, x]));
+		return [...huntBoard.prison.escaped]
+			.map((/** @type {any} */ x) => {
+				const o = byCode.get(x.code);
+				return o ? { ...o, ...x, url: o.url, lastSeen: o.lastSeen } : x;
+			})
+			.sort((/** @type {any} */ a, /** @type {any} */ b) => Number(a.claimed) - Number(b.claimed) || (b.bounty || 0) - (a.bounty || 0));
+	}
 	/** The bounty board: the prison's escaped inmates, by bounty, with links to their files. */
 	function drawEscaped(/** @type {HTMLElement} */ body, /** @type {string} */ q) {
-		const all = (huntBoard.escaped || []).filter((/** @type {any} */ x) => huntShown(`vop:${x.code}`));
+		const all = escapedList().filter((/** @type {any} */ x) => huntShown(`vop:${x.code}`));
 		const list = all.filter((/** @type {any} */ x) => !q || x.name.toLowerCase().includes(q) || String(x.member || '').includes(q));
 		body.append(make('h3', '', `Bounty board (escaped) · ${list.length}`));
 		body.append(
 			make(
 				'p',
 				'dim',
-				`Escaped inmates of the prison, highest bounty first.${huntBoard.escapedAt ? ` Updated ${fromNow(huntBoard.escapedAt)}.` : ''}`,
+				huntBoard.prison
+					? `Escaped inmates of the prison, from its board for the Order: highest bounty first, claimed ones last. Updated ${fromNow(huntBoard.prison.at)}.`
+					: `Escaped inmates of the prison, highest bounty first.${huntBoard.escapedAt ? ` Updated ${fromNow(huntBoard.escapedAt)}.` : ''}`,
 			),
 		);
 		const THREAT = { CRITICAL: '#ff5c7a', HIGH: '#ff9a5c', MEDIUM: '#ffd38a', LOW: '#9be3a0' };
@@ -2121,6 +2148,9 @@
 				t.style.color = THREAT[x.threat] || 'var(--v-dim)';
 				row.append(t);
 			}
+			if (x.claimed) {
+				row.append(make('span', 'tag', x.claimedBy ? `Claimed by ${x.claimedBy}` : 'Claimed'));
+			}
 			if (huntHidden(key)) {
 				row.append(make('span', 'tag', 'Hidden'));
 			}
@@ -2128,10 +2158,70 @@
 			if (x.bounty !== null) {
 				box.append(make('div', 'reward', `💰 L$ ${x.bounty.toLocaleString('en-US')}`));
 			}
+			if (x.sentence || x.info) {
+				box.append(make('div', 'notes', [x.sentence ? `Sentence: ${x.sentence}` : '', x.info || ''].filter(Boolean).join(' · ')));
+			}
 			const bits = [x.escapedFor ? `out for ${x.escapedFor.toLowerCase()}` : '', x.lastSeen ? `last seen in ${x.lastSeen}` : ''];
 			const foot = make('div', 'dim');
-			foot.append(document.createTextNode(`${bits.filter(Boolean).join(' · ') || 'Escaped'} · `), boardLink('Their file', x.url));
+			foot.append(document.createTextNode(`${bits.filter(Boolean).join(' · ') || 'Escaped'}${x.url ? ' · ' : ''}`));
+			if (x.url) {
+				foot.append(boardLink('Their file', x.url));
+			}
 			box.append(foot);
+			if (isMember() && isTop(state.me)) {
+				box.append(hideButton(key));
+			}
+			body.append(box);
+		}
+	}
+	/**
+	 * The prison's bounty contracts, from its board for the Order (members only): every active one, player-posted and
+	 * the ones the Void Order applied, which the public board doesn't show. Open ones first, highest first.
+	 */
+	function drawPrisonContracts(/** @type {HTMLElement} */ body, /** @type {string} */ q) {
+		if (!huntBoard.prison) {
+			return;
+		}
+		const all = huntBoard.prison.contracts.filter((/** @type {any} */ x) => huntShown(`vopc:${x.code}`));
+		const list = all
+			.filter((/** @type {any} */ x) => !q || x.target.toLowerCase().includes(q) || String(x.targetMember || '').includes(q))
+			.sort((/** @type {any} */ a, /** @type {any} */ b) => Number(a.claimed) - Number(b.claimed) || (b.amount || 0) - (a.amount || 0));
+		body.append(make('h3', '', `Prison contracts · ${list.length}`));
+		body.append(
+			make(
+				'p',
+				'dim',
+				`Every active contract on the prison's board, the ones the Order applied too (only members see this list). Updated ${fromNow(huntBoard.prison.at)}.`,
+			),
+		);
+		for (const x of list) {
+			const key = `vopc:${x.code}`;
+			const box = make('div', `box contract${key === huntFocus ? ' focus' : ''}`);
+			box.id = huntId(key);
+			const row = make('div', 'row');
+			const who = make('span', 'grow');
+			who.append(make('b', '', x.target), make('span', 'dim', x.targetMember ? ` BC #${x.targetMember}` : ''));
+			const vo = /\b(vo|order|void)/.test(x.source);
+			row.append(who, make('span', 'tag', x.code), make('span', 'tag', vo ? 'Void Order' : 'Player'));
+			if (x.claimed) {
+				row.append(make('span', 'tag', x.claimedBy ? `Claimed by ${x.claimedBy}` : 'Claimed'));
+			}
+			if (huntHidden(key)) {
+				row.append(make('span', 'tag', 'Hidden'));
+			}
+			box.append(row);
+			if (x.amount !== null) {
+				const reward = make('div', 'reward', `💰 L$ ${x.amount.toLocaleString('en-US')}`);
+				if (x.tauntBonus) {
+					reward.append(make('span', 'dim', ` (taunt bonus L$ ${x.tauntBonus.toLocaleString('en-US')})`));
+				}
+				box.append(reward);
+			}
+			if (x.reason) {
+				box.append(make('div', 'quote', `“${x.reason}”`));
+			}
+			const bits = [x.poster ? `Posted by ${x.poster}` : '', x.expires ? `until ${x.expires}` : ''];
+			box.append(make('div', 'dim', bits.filter(Boolean).join(' · ') || 'On the prison’s board'));
 			if (isMember() && isTop(state.me)) {
 				box.append(hideButton(key));
 			}

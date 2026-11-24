@@ -31,7 +31,7 @@
 
 import { DurableObject } from 'cloudflare:workers';
 import { HUNT_BOARD_URL } from './hunt-board.js';
-import { BOUNTY_BOARD_URL, fetchBounties, fetchHunting } from './vop-source.js';
+import { BOUNTY_BOARD_URL, fetchBounties, fetchHunting, fetchOrderBoard } from './vop-source.js';
 import { ORDER_SHEET_CSV, parseOrderSheet } from './order-sheet.js';
 import { addReport, clearReports, listReports } from './reports.js';
 import { badgeOf, setBadge } from './badges.js';
@@ -428,6 +428,8 @@ export class Order extends DurableObject {
 			this.hunt = (await ctx.storage.get('hunt')) || { pages: {}, of: 0, tried: 0, next: [] };
 			/** @type {{ list: any[], at: number }} The Order's bounties, from its sheet. */
 			this.sheet = (await ctx.storage.get('sheet')) || { list: [], at: 0 };
+			// (the prison's board for the Order, read with the Order's key: for members only)
+			this.prison = (await ctx.storage.get('prison')) || null;
 			await loadLend(this);
 			await loadBotLinks(this);
 		});
@@ -937,7 +939,7 @@ export class Order extends DurableObject {
 					return await this.roll(ws, a, p);
 				case 'hunt':
 					this.huntCheck();
-					return this.send(ws, { t: 'hunt', ...ridOf(p), board: this.huntBoard() });
+					return this.send(ws, { t: 'hunt', ...ridOf(p), board: this.huntBoard(a) });
 				case 'getroll':
 					return this.getRoll(ws, p);
 				case 'report':
@@ -1088,7 +1090,7 @@ export class Order extends DurableObject {
 		if (this.statusOf(a) === 'member') {
 			this.send(ws, { t: 'orders', orders: this.ordersOf(member) });
 		}
-		const board = this.huntBoard();
+		const board = this.huntBoard(a);
 		if (board) {
 			this.send(ws, { t: 'hunt', board });
 		}
@@ -1841,7 +1843,7 @@ export class Order extends DurableObject {
 			return;
 		}
 		this.hunt.tried = Date.now();
-		this.hunt.next = [{ k: 'sheet' }, { k: 'hunt', n: 1 }, { k: 'bounty', n: 1 }];
+		this.hunt.next = [...(this.orderKey ? [{ k: 'prison' }] : []), { k: 'sheet' }, { k: 'hunt', n: 1 }, { k: 'bounty', n: 1 }];
 		this.ctx.waitUntil(this.ctx.storage.put('hunt', this.hunt).then(() => this.ctx.storage.setAlarm(Date.now())));
 	}
 	/**
@@ -1849,7 +1851,7 @@ export class Order extends DurableObject {
 	 * each), the bounty board's escaped inmates, the Order's bounties, and the keys the hierarchy has hidden (`hidden`:
 	 * Order bounties by their key, escaped inmates as "vop:<prison number>"). Null before anything was read.
 	 */
-	huntBoard() {
+	huntBoard(a = null) {
 		const pages = Object.keys(this.hunt.pages)
 			.map(Number)
 			.sort((a, b) => a - b)
@@ -1878,13 +1880,23 @@ export class Order extends DurableObject {
 			order: sheet.list,
 			orderAt: sheet.at,
 			hidden: Object.keys(this.hunt.hidden || {}),
+			// (the prison's own board for the Order: every escaped inmate and every contract, VO-applied ones too, with
+			// who claimed what; members only)
+			...(a && this.statusOf(a) === 'member' && this.prison
+				? { prison: { escaped: this.prison.escaped, contracts: this.prison.contracts, counts: this.prison.counts, at: this.prison.at } }
+				: {}),
 		};
 	}
 	/** Sends everyone signed in the board as it is now. */
 	huntSend() {
-		const out = this.huntBoard();
-		for (const { ws } of this.sockets()) {
-			this.send(ws, { t: 'hunt', board: out });
+		const open = this.huntBoard();
+		let members = null;
+		for (const { ws, a } of this.sockets()) {
+			const mine = this.statusOf(a) === 'member';
+			if (mine && !members) {
+				members = this.huntBoard(a);
+			}
+			this.send(ws, { t: 'hunt', board: mine ? members : open });
 		}
 	}
 	/**
@@ -1923,7 +1935,9 @@ export class Order extends DurableObject {
 			job = { k: 'hunt', n: Number(new URL(job).searchParams.get('p')) || 1 };
 		}
 		await this.ctx.storage.put('hunt', this.hunt);
-		if (job.k === 'sheet') {
+		if (job.k === 'prison') {
+			await this.readPrison();
+		} else if (job.k === 'sheet') {
 			await this.readSheet();
 		} else if (job.k === 'bounty') {
 			await this.readBounties(job.n);
@@ -1933,7 +1947,7 @@ export class Order extends DurableObject {
 		await this.ctx.storage.put('hunt', this.hunt);
 		const next = this.hunt.next[0];
 		if (next) {
-			const gap = typeof next === 'object' && next.k === 'sheet' ? 1000 : Number(this.env.HUNT_GAP) || LIMITS.huntGap;
+			const gap = typeof next === 'object' && (next.k === 'sheet' || next.k === 'prison') ? 1000 : Number(this.env.HUNT_GAP) || LIMITS.huntGap;
 			await this.ctx.storage.setAlarm(Date.now() + gap);
 		}
 	}
@@ -1988,6 +2002,25 @@ export class Order extends DurableObject {
 				this.hunt.next.push({ k: 'bounty', n: p });
 			}
 		}
+		this.huntSend();
+	}
+	/** The Order's key to the prison's board (the VOP_ORDER_KEY secret), or ''. */
+	get orderKey() {
+		return typeof this.env.VOP_ORDER_KEY === 'string' ? this.env.VOP_ORDER_KEY.trim() : '';
+	}
+	/** The prison's board for the Order: kept in its own record (it can be long), read again only when it changed. */
+	async readPrison() {
+		const board = await fetchOrderBoard(this.orderKey, (this.prison && this.prison.etag) || '', this.env.ORDER_BOARD_URL || undefined);
+		if (!board.ok) {
+			console.warn('prison board for the Order: did not read', (board.problems || []).slice(0, 5));
+			return;
+		}
+		if (board.same && this.prison) {
+			this.prison.at = Date.now();
+		} else {
+			this.prison = { escaped: board.escaped, contracts: board.contracts, counts: board.counts, etag: board.etag || '', at: Date.now() };
+		}
+		await this.ctx.storage.put('prison', this.prison);
 		this.huntSend();
 	}
 	/** The Order's sheet: kept in its own record, since it can be long. */

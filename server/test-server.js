@@ -17,7 +17,20 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
  * invites are 'CODE<member>' in group 'g1', members in `inGroup` are in already, and `down` answers 500. It also
  * serves the hunt board's two pages from the fixtures (dev:test's HUNT_BOARD_URL), or junk while `board` is 'junk'.
  */
-const relay = { calls: [], inGroup: new Set(), down: false, board: 'fixtures', boardHits: [] };
+const relay = { calls: [], inGroup: new Set(), down: false, board: 'fixtures', boardHits: [], orderHits: [] };
+/** The prison's board for the Order (dev:test's ORDER_BOARD_URL, key test-order-key). Made up. */
+const ORDER_BOARD = {
+	escaped: [
+		{ barcode: 'VOP-000408', name: 'Escapee One', bc_id: '100101', bounty_value: 217657242, bounty_value_base: 200000000, threat_level: 'critical', tags: ['violent'], escaped_at: '2026-09-20 10:00:00', info: 'Last seen near the docks.', sentence: '10 years', release_date: '2036-01-01', claimed: false },
+		{ barcode: 'VOP-000500', name: 'Taken Already', bc_id: '100102', bounty_value: 5000, threat_level: 'low', tags: [], escaped_at: '2026-11-20 10:00:00', claimed: true, claimed_at: '2026-11-23 10:00:00', claimed_by_hunter: 'Hunter Hal', claimed_by_bc_id: '100200' },
+	],
+	contracts: [
+		{ code: 'BH-9001', poster_bc_id: '100300', poster_name: 'Poster Pam', target_bc_id: '100037', target_name: 'Ivy', amount: 1500, amount_base: 1400, taunt_bonus: 100, reason: 'Stole my cake', source: 'player', status: 'open', claimed: false, created_at: '2026-11-20 10:00:00', expires_at: '2026-12-20 10:00:00' },
+		{ code: 'VO-0042', poster_bc_id: '1', poster_name: 'The Void Order', target_bc_id: '100555', target_name: 'Hidden Target', amount: 50000, reason: 'Angered the Order', source: 'void_order', status: 'open', claimed: false, created_at: '2026-11-21 10:00:00', expires_at: '' },
+	],
+	counts: { escaped: 2, contracts: 2 },
+	generated_at: '2026-11-24T22:00:00+00:00',
+};
 const FIXTURES = ['hunt-board.html', 'hunt-board-2.html'].map((f) => require('fs').readFileSync(`${__dirname}/test/fixtures/${f}`, 'utf8'));
 const BOUNTIES = require('fs').readFileSync(`${__dirname}/test/fixtures/bounty-board.html`, 'utf8');
 const SHEET = require('fs').readFileSync(`${__dirname}/test/fixtures/order-sheet.csv`, 'utf8');
@@ -26,6 +39,19 @@ const relayServer = require('http').createServer((req, res) => {
 		relay.boardHits.push({ url: req.url, agent: req.headers['user-agent'], board: relay.board, at: Date.now() });
 		res.writeHead(200, { 'content-type': 'text/html' });
 		return res.end(BOUNTIES);
+	}
+	if (req.url.startsWith('/order-board')) {
+		relay.orderHits.push({ key: req.headers['x-order-api-key'], tag: req.headers['if-none-match'] || '', agent: req.headers['user-agent'] });
+		if (req.headers['x-order-api-key'] !== 'test-order-key') {
+			res.writeHead(403);
+			return res.end();
+		}
+		if (req.headers['if-none-match'] === '"v1"') {
+			res.writeHead(304, { ETag: '"v1"' });
+			return res.end();
+		}
+		res.writeHead(200, { 'content-type': 'application/json', ETag: '"v1"' });
+		return res.end(JSON.stringify(ORDER_BOARD));
 	}
 	if (req.url.startsWith('/order-sheet.csv')) {
 		res.writeHead(200, { 'content-type': 'text/csv' });
@@ -673,6 +699,18 @@ async function joined(member, name) {
 		'the Order’s bounties: only those with a member number and not expired',
 		full.order.map((x) => x.name),
 	);
+	// The prison's board for the Order: read with the Order's key, again only if it changed, and only for members.
+	const mine = full.prison;
+	const vo = mine && mine.contracts.find((x) => x.code === 'VO-0042');
+	const taken = mine && mine.escaped.find((x) => x.code === 'VOP-000500');
+	check(
+		mine && mine.contracts.length === 2 && vo && vo.targetMember === 100555 && vo.amount === 50000 && vo.source === 'void_order' &&
+			taken && taken.claimed && taken.claimedBy === 'Hunter Hal' && taken.claimedByMember === 100200,
+		'members get the prison’s board for the Order: every contract, VO-applied ones too, and who claimed whom',
+		mine,
+	);
+	check(relay.orderHits.length >= 1 && relay.orderHits.every((h) => h.key === 'test-order-key' && /^VoidOrderAddon\//.test(h.agent || '')), 'read with the Order’s key, naming the add-on', relay.orderHits[0]);
+	check(!(boardOf(late) || {}).prison && !('prison' in ((await late.req({ t: 'hunt' })).board || {})), 'guests never get it (nor its key)');
 	const prison = relay.boardHits.filter((h) => h.at).map((h) => h.at);
 	check(
 		prison.every((t, i) => i === 0 || t - prison[i - 1] >= 250),

@@ -1,7 +1,7 @@
 // Checks the readers for the Void Order Prison's pages: node test-vop-source.js. The fixtures are made up in the
 // site's markup (the repo is public).
 import { readFileSync } from 'node:fs';
-import { outFor, parseApiInmates, parseBountyBoard } from './src/vop-source.js';
+import { outFor, parseApiInmates, parseBountyBoard, parseOrderBoard } from './src/vop-source.js';
 
 let failed = 0;
 let passed = 0;
@@ -62,6 +62,25 @@ check(r2.member === null && r2.bounty === 0 && r2.escapedFor === '5 HOURS', 'no 
 check(api.page.n === 2 && api.page.of === 3 && api.total === 115, 'its page and total from the API', [api.page, api.total]);
 check(!parseApiInmates({ nope: 1 }).ok && !parseApiInmates(null).ok, 'something that is not the API list is refused');
 check(outFor('2026-11-24 11:48:00', now) === '12 MIN' && outFor('2026-11-23 12:00:00', now) === '1 DAY' && outFor('nope', now) === '', 'time out, as the site writes it');
+
+// The prison's board for the Order (made up, in its documented fields).
+const ob = parseOrderBoard(
+	{
+		escaped: [
+			{ barcode: 'VOP-000601', name: 'Out &amp; About', bc_id: '100700', bounty_value: 9000, bounty_value_base: 8000, threat_level: 'high', tags: ['casino-debt'], escaped_at: '2026-11-23 12:00:00', info: 'x'.repeat(500), sentence: '5 years', release_date: '2031-01-01', claimed: true, claimed_at: '2026-11-24 10:00:00', claimed_by_hunter: 'Hal', claimed_by_bc_id: '100800' },
+			{ barcode: 'nope', name: 'Bad' },
+		],
+		contracts: [{ code: 'VO-1', poster_bc_id: '1', poster_name: 'The Order', target_bc_id: '100900', target_name: 'Someone', amount: 500, amount_base: 400, taunt_bonus: 100, reason: 'Because', source: 'VO', status: 'Open', claimed: false, created_at: '2026-11-24 10:00:00', expires_at: '2026-12-24 10:00:00' }],
+		counts: { escaped: 2, contracts: 1 },
+		generated_at: '2026-11-24T22:00:00+00:00',
+	},
+	now,
+);
+const [oe] = ob.escaped;
+const [oc] = ob.contracts;
+check(ob.escaped.length === 1 && ob.problems.length === 1 && oe.name === 'Out & About' && oe.member === 100700 && oe.threat === 'HIGH' && oe.tags.join() === 'Casino Debt' && oe.escapedFor === '1 DAY' && oe.claimed && oe.claimedBy === 'Hal' && oe.claimedByMember === 100800 && oe.info.length === 300, 'the Order board: an escaped inmate with who claimed them (long text cut)', oe);
+check(oc.code === 'VO-1' && oc.targetMember === 100900 && oc.posterMember === 1 && oc.amount === 500 && oc.tauntBonus === 100 && oc.source === 'vo' && oc.status === 'open' && oc.expires === '2026-12-24 10:00:00' && !oc.claimed, 'a contract: target, poster, amount, source, status, dates', oc);
+check(ob.counts.escaped === 2 && ob.counts.contracts === 1 && !parseOrderBoard({ escaped: [] }).ok && !parseOrderBoard(null).ok, 'its counts; something else is refused');
 
 console.log(`\n${passed} ok, ${failed} failed`);
 process.exit(failed ? 1 : 0);
