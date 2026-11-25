@@ -1830,6 +1830,13 @@ export class Order extends DurableObject {
 	get bountyUrl() {
 		return typeof this.env.BOUNTY_BOARD_URL === 'string' && this.env.BOUNTY_BOARD_URL ? this.env.BOUNTY_BOARD_URL : BOUNTY_BOARD_URL;
 	}
+	/**
+	 * Whether the Order's own bounty sheet is read: off while the sheet isn't kept up (owner, 24 Nov 2026), kept for when
+	 * it is again. Turn it on with the ORDER_SHEET var set to "on" (wrangler.toml [vars] or --var); nothing else changes.
+	 */
+	get sheetOn() {
+		return this.env.ORDER_SHEET === 'on';
+	}
 	/** The Order's sheet as CSV (ORDER_SHEET_URL for a test server). */
 	get sheetUrl() {
 		return typeof this.env.ORDER_SHEET_URL === 'string' && this.env.ORDER_SHEET_URL ? this.env.ORDER_SHEET_URL : ORDER_SHEET_CSV;
@@ -1846,7 +1853,7 @@ export class Order extends DurableObject {
 			return;
 		}
 		this.hunt.tried = Date.now();
-		this.hunt.next = [...(this.orderKey ? [{ k: 'prison' }] : []), { k: 'sheet' }, { k: 'hunt', n: 1 }, { k: 'bounty', n: 1 }];
+		this.hunt.next = [...(this.orderKey ? [{ k: 'prison' }] : []), ...(this.sheetOn ? [{ k: 'sheet' }] : []), { k: 'hunt', n: 1 }, { k: 'bounty', n: 1 }];
 		this.ctx.waitUntil(this.ctx.storage.put('hunt', this.hunt).then(() => this.ctx.storage.setAlarm(Date.now())));
 	}
 	/**
@@ -1860,7 +1867,8 @@ export class Order extends DurableObject {
 			.sort((a, b) => a - b)
 			.map((n) => this.hunt.pages[n]);
 		const bountyPages = Object.values((this.hunt.bounty && this.hunt.bounty.pages) || {});
-		const sheet = this.sheet || { list: [], at: 0 };
+		// (the Order's sheet only while it's read: an old copy is never shown)
+		const sheet = (this.sheetOn && this.sheet) || { list: [], at: 0 };
 		if (!pages.length && !bountyPages.length && !sheet.at) {
 			return null;
 		}

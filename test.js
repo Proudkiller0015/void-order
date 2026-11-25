@@ -41,6 +41,21 @@ BOARD[0] = BOARD[0].replace('BC #100037', 'BC #12');
  * serves the hunt board too (dev:test's HUNT_BOARD_URL).
  */
 const relay = http.createServer((req, res) => {
+	if (req.url.startsWith('/order-board')) {
+		// (the prison's board for the Order: Bea's volunteers' contract is on it too, and one the Order applied)
+		res.writeHead(req.headers['x-order-api-key'] === 'test-order-key' ? 200 : 403, { 'content-type': 'application/json', etag: '"t1"' });
+		return res.end(
+			JSON.stringify({
+				escaped: [{ barcode: 'VOP-000408', name: 'Escapee One', bc_id: '100101', bounty_value: 217657242, threat_level: 'critical', tags: [], escaped_at: '2026-09-20 10:00:00', claimed: false }],
+				contracts: [
+					{ code: 'BH-003170', poster_bc_id: '100300', poster_name: 'Poster Pam', target_bc_id: '12', target_name: 'Ivy & “Moth”', amount: 1500, source: 'player', status: 'open', claimed: false, created_at: '2026-11-20 10:00:00', expires_at: '' },
+					{ code: 'VO-0099', poster_bc_id: '1', poster_name: 'The Void Order', target_bc_id: '100555', target_name: 'Hidden Target', amount: 50000, reason: 'Angered the Order', source: 'void_order', status: 'open', claimed: false, created_at: '2026-11-21 10:00:00', expires_at: '' },
+				],
+				counts: { escaped: 1, contracts: 2 },
+				generated_at: '2026-11-24T22:00:00+00:00',
+			}),
+		);
+	}
 	if (req.url.startsWith('/bounty-board')) {
 		res.writeHead(200, { 'content-type': 'text/html' });
 		return res.end(fs.readFileSync(path.join(__dirname, 'server', 'test', 'fixtures', 'bounty-board.html')));
@@ -1207,15 +1222,28 @@ const openCardOf = async (page, name) => {
 			.catch(() => {});
 		const board = await panelText(page);
 		check(
-			'the hunt board lists the contracts, with their notes, and the most wanted',
-			/Updated[\s\S]*HUNTING BOARD \(VOLUNTEERS\) · 102[\s\S]*Ivy & “Moth” BC #12[\s\S]*BH-003170[\s\S]*1,500 credits \+ 100 \(taunted — alive only\)[\s\S]*“Run & hide!”[\s\S]*Their wants and limits\s+Catch me off guard[\s\S]*MOST WANTED[\s\S]*Escapee 1 VOP-000408[\s\S]*CRITICAL/.test(
-				board,
-			),
+			'the hunt board lists the volunteers’ contracts and the most wanted',
+			/Updated[\s\S]*HUNTING BOARD \(VOLUNTEERS\) · 101[\s\S]*MOST WANTED[\s\S]*VOP-000349/.test(board),
 			board.slice(0, 900),
+		);
+		// Each contract and inmate once: Bea's contract is on the prison's board for the Order too, so it shows there
+		// only, with the volunteers' board's notes; Escapee One is on the bounty board, so not in the most wanted.
+		const section = (/** @type {string} */ from, /** @type {string} */ to) => board.slice(board.indexOf(from), to ? board.indexOf(to) : undefined);
+		check(
+			'a contract on both boards shows once, in the prison’s list, with its wants and limits',
+			board.split('BH-003170').length === 2 &&
+				/PRISON CONTRACTS · 2[\s\S]*Ivy & “Moth” BC #12[\s\S]*BH-003170[\s\S]*L\$ 1,500[\s\S]*Their wants and limits\s+Catch me off guard/.test(board) &&
+				!section('HUNTING BOARD', 'MOST WANTED').includes('Ivy & “Moth”'),
+			section('PRISON CONTRACTS', 'BOUNTY BOARD').slice(0, 600),
+		);
+		check(
+			'an escaped inmate on the bounty board isn’t in the most wanted too',
+			!section('MOST WANTED', 'PRISON CONTRACTS').includes('VOP-000408') && /BOUNTY BOARD \(ESCAPED\) · 1[\s\S]*Escapee One/.test(board),
+			section('BOUNTY BOARD', '').slice(0, 300),
 		);
 		check(
 			'then the bounty board (escaped inmates, with their files) and the Order’s own bounties',
-			/BOUNTY BOARD \(ESCAPED\) · 2[\s\S]*Escapee & One BC #100101[\s\S]*L\$ 217,657,242[\s\S]*Their file[\s\S]*HOLY ORDER OF VOID BOUNTIES · 3[\s\S]*Target Five BC #100005[\s\S]*Until 12\/31\/2099[\s\S]*A battle to the death/.test(
+			/BOUNTY BOARD \(ESCAPED\) · 1[\s\S]*Escapee One BC #100101[\s\S]*L\$ 217,657,242[\s\S]*Their file[\s\S]*HOLY ORDER OF VOID BOUNTIES · 3[\s\S]*Target Five BC #100005[\s\S]*Until 12\/31\/2099[\s\S]*A battle to the death/.test(
 				board,
 			),
 			board.slice(board.indexOf('BOUNTY BOARD'), board.indexOf('BOUNTY BOARD') + 900),
@@ -1240,7 +1268,7 @@ const openCardOf = async (page, name) => {
 		await page.waitForSelector('#void-panel .contract.focus', { timeout: 5000 }).catch(() => {});
 		check(
 			'clicking the target opens her contract on the board',
-			await page.evaluate(() => document.querySelector('#void-panel .contract.focus')?.id === 'hunt-BH-003170'),
+			await page.evaluate(() => document.querySelector('#void-panel .contract.focus')?.id === 'hunt-vopc_BH-003170'),
 		);
 		await page.evaluate(() => document.querySelectorAll('body > :not(canvas)').forEach((el) => el.classList.add('vo-test-hidden')));
 		await page.addStyleTag({ content: '.vo-test-hidden { visibility: hidden !important; }' });

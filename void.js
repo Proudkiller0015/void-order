@@ -1905,7 +1905,9 @@
 		const n = C.MemberNumber;
 		const contract = huntBoard.contracts.find((/** @type {any} */ x) => x.member === n && x.status === 'open');
 		if (contract) {
-			return { id: contract.code, text: `Bounty: ${credits(contract)}` };
+			// (on the prison's board for the Order too, it's listed there: the target opens it there)
+			const twin = [...contractTwins()].find(([, c]) => c === contract);
+			return { id: twin ? `vopc:${twin[0]}` : contract.code, text: `Bounty: ${credits(contract)}` };
 		}
 		// (members: the prison's own board, with every contract on them, VO-applied ones too; claimed ones are taken)
 		const prisonContract = ((huntBoard.prison && huntBoard.prison.contracts) || []).find(
@@ -2029,7 +2031,10 @@
 		filter.addEventListener('input', () => render(true));
 		body.append(filter);
 		const q = String(drafts['h:filter'] || '').toLowerCase();
+		// (each contract once: one the prison's board for the Order has too shows there)
+		const twins = new Set(contractTwins().values());
 		const list = huntBoard.contracts
+			.filter((/** @type {any} */ c) => !twins.has(c))
 			.filter((/** @type {any} */ c) => !q || c.name.toLowerCase().includes(q) || String(c.member || '').includes(q))
 			.sort(
 				(/** @type {any} */ a, /** @type {any} */ b) =>
@@ -2065,13 +2070,16 @@
 			box.append(foot);
 			body.append(box);
 		}
-		if (huntBoard.wanted.length) {
+		// (each inmate once: those on the bounty board below show there, with where they were last seen)
+		const listed = new Set(escapedList().map((/** @type {any} */ x) => x.code));
+		const wanted = huntBoard.wanted.filter((/** @type {any} */ x) => !listed.has(x.code));
+		if (wanted.length) {
 			body.append(
 				make('h3', '', 'Most wanted'),
 				make('p', 'dim', 'Escaped inmates of the prison. They have no member number on the board.'),
 			);
 			const THREAT = { CRITICAL: '#ff5c7a', HIGH: '#ff9a5c', MEDIUM: '#ffd38a', LOW: '#9be3a0' };
-			for (const x of huntBoard.wanted) {
+			for (const x of wanted) {
 				const row = make('div', 'member');
 				const who = make('span', 'grow');
 				who.append(make('b', '', x.name), make('span', 'dim', ` ${x.code}`));
@@ -2094,7 +2102,10 @@
 		}
 		drawPrisonContracts(body, q);
 		drawEscaped(body, q);
-		drawOrderBounties(body, q);
+		// (only while the Order's sheet is read: off until it's kept up again)
+		if ((huntBoard.order || []).length) {
+			drawOrderBounties(body, q);
+		}
 	}
 	/** Hide / Show again, for the hierarchy's top: for players who asked out of character to be left alone. */
 	function hideButton(/** @type {string} */ key) {
@@ -2103,6 +2114,32 @@
 	}
 	/** Which bounties of a list you see: the hierarchy's top sees the hidden ones too, marked. */
 	const huntShown = (/** @type {string} */ key) => !huntHidden(key) || (isMember() && isTop(state.me));
+	/**
+	 * Each contract once: the volunteers' contracts the prison's board for the Order has too (members), by prison
+	 * contract code → the volunteers' one. Matched by code, else (players' contracts) by member number when each list has
+	 * just one contract on that person. Those show in the prison's list only, with the volunteers' board's details.
+	 * @returns {Map<string, any>}
+	 */
+	function contractTwins() {
+		const twins = new Map();
+		const prison = (huntBoard.prison && huntBoard.prison.contracts) || [];
+		if (!prison.length) {
+			return twins;
+		}
+		const open = huntBoard.contracts || [];
+		const count = (/** @type {any[]} */ l, /** @type {(x: any) => any} */ f, /** @type {any} */ v) => l.filter((x) => f(x) === v).length;
+		for (const x of prison) {
+			let c = open.find((/** @type {any} */ o) => o.code === x.code);
+			// (by member number only for players' contracts: the ones the Order applied are never on the volunteers' board)
+			if (!c && x.targetMember && !/\b(vo|order|void)/.test(x.source || '') && count(prison, (y) => y.targetMember, x.targetMember) === 1 && count(open, (o) => o.member, x.targetMember) === 1) {
+				c = open.find((/** @type {any} */ o) => o.member === x.targetMember);
+			}
+			if (c && ![...twins.values()].includes(c)) {
+				twins.set(x.code, c);
+			}
+		}
+		return twins;
+	}
 	/**
 	 * The escaped inmates: for members, the prison's own board for the Order (who claimed whom), with the public list's
 	 * file links and sightings; for everyone else the public list.
@@ -2194,8 +2231,11 @@
 				`Every active contract on the prison's board, the ones the Order applied too (only members see this list). Updated ${fromNow(huntBoard.prison.at)}.`,
 			),
 		);
+		const twins = contractTwins();
 		for (const x of list) {
 			const key = `vopc:${x.code}`;
+			// (the same contract on the volunteers' board: its details here, and it isn't listed there)
+			const twin = twins.get(x.code);
 			const box = make('div', `box contract${key === huntFocus ? ' focus' : ''}`);
 			box.id = huntId(key);
 			const row = make('div', 'row');
@@ -2219,8 +2259,16 @@
 			}
 			if (x.reason) {
 				box.append(make('div', 'quote', `“${x.reason}”`));
+			} else if (twin && twin.quote) {
+				box.append(make('div', 'quote', `“${twin.quote}”`));
 			}
-			const bits = [x.poster ? `Posted by ${x.poster}` : '', x.expires ? `until ${x.expires}` : ''];
+			if (twin) {
+				if (twin.tracking === 'live') {
+					row.append(make('span', 'tag', 'Online now'));
+				}
+				box.append(make('div', 'dim', 'Their wants and limits'), make('div', 'notes', twin.notes || 'None written: ask them first.'));
+			}
+			const bits = [x.poster ? `Posted by ${x.poster}` : '', x.expires ? `until ${x.expires}` : '', twin && twin.code !== x.code ? twin.code : ''];
 			box.append(make('div', 'dim', bits.filter(Boolean).join(' · ') || 'On the prison’s board'));
 			if (isMember() && isTop(state.me)) {
 				box.append(hideButton(key));
