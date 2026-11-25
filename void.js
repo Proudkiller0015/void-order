@@ -5161,6 +5161,7 @@
 		const c = b && t >= CHAPTER_FROM ? drafts['in:c'] || '' : '';
 		const since = field('in:since', '', 10);
 		since.type = 'date';
+		since.max = dayOf(Date.now());
 		since.classList.add('auto');
 		wrap.append(
 			label('People: one per line, member number, name'),
@@ -5229,6 +5230,10 @@
 						return;
 					}
 					const day = dayAt(String(drafts['in:since'] || ''));
+					if (day > Date.now() + 864e5) {
+						panelSay('⚠ That join date is in the future: check the year.');
+						return;
+					}
 					return act(
 						{
 							t: 'add',

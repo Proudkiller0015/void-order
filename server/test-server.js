@@ -413,6 +413,8 @@ async function joined(member, name) {
 	);
 	check((await b.req({ t: 'add', people: [{ member: 30, name: 'Ivy' }], branch: 'priest', tier: 1 })).why, 'or into the Priests');
 	check((await b.req({ t: 'add', people: [{ member: 30, name: 'Ivy' }] })).why, 'or with no place');
+	const ivyLater = await b.req({ t: 'add', people: [{ member: 30, name: 'Ivy' }], branch: 'paladin', tier: 1, since: Date.UTC(3026, 2, 23, 12) });
+	check(ivyLater.t === 'error' && !listed(a, 30), 'a join date in the future (a mistyped year) is refused, not swapped for today');
 	const ivy = await b.req({
 		t: 'add',
 		people: [

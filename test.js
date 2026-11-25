@@ -131,6 +131,8 @@ async function peer(member, name, code = '') {
 async function gamePage(browser, { me, other, settings = {}, slimebeep = false, grabber = false, addon = true }) {
 	const page = await browser.newPage();
 	await page.setViewport({ width: 1600, height: 900 });
+	// (west of UTC, where a date read as midnight UTC shows as the day before)
+	await page.emulateTimezone('America/New_York');
 	const errors = [];
 	page.on('pageerror', (e) => errors.push(String(e.message).split('\n')[0]));
 	if (process.env.DEBUG) page.on('console', (m) => console.log(`[${me[1]}] ${m.text()}`));
@@ -474,6 +476,12 @@ const openCardOf = async (page, name) => {
 			dateSet && bea.state.members.find((m) => m.n === 13)?.joined === Date.UTC(2025, 7, 18, 12),
 			bea.state.members.find((m) => m.n === 13)?.joined,
 		);
+		const shownDay = await page.evaluate(() => {
+			const inputs = [...document.querySelectorAll('#void-panel main input[type="date"]')];
+			const el = /** @type {HTMLInputElement | undefined} */ (inputs[inputs.length - 1]);
+			return el ? el.value : '';
+		});
+		check('the day set reads back as the same day in New York', shownDay === '2025-08-18', shownDay);
 		const beaDate = await bea.req({ t: 'since', member: 11, at: Date.UTC(2025, 0, 1, 12) });
 		check("a leader can't move the Founder's join date", beaDate.t === 'error', beaDate);
 		// Linked on Discord (the Order's bot, signed with dev:test's test key), Cat's rank comes from her rank role there.

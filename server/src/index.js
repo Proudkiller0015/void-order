@@ -1553,8 +1553,11 @@ export class Order extends DurableObject {
 		if (new Set(people.map((x) => x.n)).size !== people.length) {
 			return this.no(ws, 'a member number is listed twice', p);
 		}
-		const since = Number(p.since);
-		const joined = since > 0 && since <= Date.now() ? since : Date.now();
+		const since = p.since === undefined ? 0 : joinDay(p.since);
+		if (p.since !== undefined && !since) {
+			return this.no(ws, 'pick a real join day, not in the future', p);
+		}
+		const joined = since || Date.now();
 		const codes = [];
 		for (const x of people) {
 			const code = newCode();
