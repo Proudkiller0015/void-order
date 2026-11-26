@@ -37,6 +37,7 @@ import { addReport, clearReports, listReports } from './reports.js';
 import { badgeOf, setBadge } from './badges.js';
 import { endLendTo, lend, lentTo, loadLend, recall } from './lend.js';
 import { botCall, botKey, loadBotLinks, rankFromDiscord } from './bot-api.js';
+import { VOP_BODY_MAX, VOP_PUSH_RETRY, VOP_PUSH_RUN, VOP_RANK_URL, VOP_READ_GAP, eventKeys, pushRank, vopSecret, vopSigned } from './vop-push.js';
 import WEAPONS from '../../assets/weapons/index.json';
 
 const LIMITS = {
@@ -384,6 +385,21 @@ export default {
 			}
 			return Response.json(await order.botCall(body));
 		}
+		// The prison's site (see vop-push.js): something changed on its board. Signed with the shared secret.
+		if (url.pathname === '/vop' && req.method === 'POST') {
+			const secret = vopSecret(env);
+			if (!secret) {
+				return new Response('Not found', { status: 404 });
+			}
+			const body = await req.arrayBuffer();
+			if (body.byteLength > VOP_BODY_MAX) {
+				return new Response('Too long', { status: 413 });
+			}
+			if (!(await vopSigned(secret, body, req.headers.get('X-VOP-Signature')))) {
+				return new Response('Bad signature', { status: 401 });
+			}
+			return Response.json(await order.vopEvent(eventKeys(new TextDecoder().decode(body))));
+		}
 		if (url.pathname !== '/ws') {
 			return new Response('Not found', { status: 404 });
 		}
@@ -430,6 +446,9 @@ export class Order extends DurableObject {
 			this.sheet = (await ctx.storage.get('sheet')) || { list: [], at: 0 };
 			// (the prison's board for the Order, read with the Order's key: for members only)
 			this.prison = (await ctx.storage.get('prison')) || null;
+			/** @type {Record<number, { r: string, b: string, ok: boolean, at: number }>} What the prison was last told of each member's rank. */
+			this.vopPushed = (await ctx.storage.get('vopPushed')) || {};
+			this.vopReadAt = 0;
 			await loadLend(this);
 			await loadBotLinks(this);
 		});
@@ -589,6 +608,7 @@ export class Order extends DurableObject {
 		} else {
 			await this.ctx.storage.delete([`m:${n}`, `pic:${n}`]);
 		}
+		await this.vopSoon();
 	}
 	/** Adds a line to the log (kept for the Founder and admins). */
 	async note(by, text) {
@@ -1123,6 +1143,7 @@ export class Order extends DurableObject {
 		};
 		this.members[a.member] = this.newMember(a.member, clean(p.myName, LIMITS.name) || a.name, a.pub);
 		await this.ctx.storage.put('meta', this.meta);
+		await this.vopSoon();
 		await this.putMember(a.member);
 		await this.note(a.member, `${this.nameOf(a.member)} founded the ${ORDER_NAME}`);
 		this.ok(ws, p);
@@ -1256,6 +1277,7 @@ export class Order extends DurableObject {
 			this.meta.founder = n;
 			this.meta.admins = this.meta.admins.filter((x) => x !== n);
 			await this.ctx.storage.put('meta', this.meta);
+			await this.vopSoon();
 			await this.note(0, `${this.nameOf(n)} is now the Founder (${String(by || 'Discord').slice(0, 60)}, on Discord)`);
 			this.broadcast();
 			this.pushAllOrders();
@@ -1402,6 +1424,7 @@ export class Order extends DurableObject {
 		const admins = this.meta.admins.filter((n) => n !== m.n);
 		this.meta.admins = p.on === true ? [...admins, m.n] : admins;
 		await this.ctx.storage.put('meta', this.meta);
+		await this.vopSoon();
 		const what = p.on === true ? `made ${this.nameOf(m.n)} an admin` : `took ${this.nameOf(m.n)}'s admin powers away`;
 		await this.note(me, `${this.nameOf(me)} ${what}`);
 		this.ok(ws, p);
@@ -1425,6 +1448,7 @@ export class Order extends DurableObject {
 		this.chatRemove(m.n);
 		this.meta.admins = this.meta.admins.filter((n) => n !== m.n);
 		await this.ctx.storage.put('meta', this.meta);
+		await this.vopSoon();
 		await this.putMember(m.n);
 		this.ok(ws, p);
 		this.broadcast();
@@ -1587,6 +1611,7 @@ export class Order extends DurableObject {
 		this.chatRemove(me);
 		this.meta.admins = this.meta.admins.filter((n) => n !== me);
 		await this.ctx.storage.put('meta', this.meta);
+		await this.vopSoon();
 		await this.putMember(me);
 		this.ok(ws, p);
 		this.broadcast();
@@ -1606,6 +1631,7 @@ export class Order extends DurableObject {
 		this.meta.founder = m.n;
 		this.meta.admins = this.meta.admins.filter((n) => n !== m.n);
 		await this.ctx.storage.put('meta', this.meta);
+		await this.vopSoon();
 		await this.note(me, `${this.nameOf(me)} handed the Founder's place to ${this.nameOf(m.n)}`);
 		this.ok(ws, p);
 		this.broadcast();
@@ -1710,6 +1736,7 @@ export class Order extends DurableObject {
 			this.meta.open = p.open;
 		}
 		await this.ctx.storage.put('meta', this.meta);
+		await this.vopSoon();
 		await this.note(me, `${this.nameOf(me)} changed the about page`);
 		this.ok(ws, p);
 		this.broadcast();
@@ -1853,7 +1880,7 @@ export class Order extends DurableObject {
 			return;
 		}
 		this.hunt.tried = Date.now();
-		this.hunt.next = [...(this.orderKey ? [{ k: 'prison' }] : []), ...(this.sheetOn ? [{ k: 'sheet' }] : []), { k: 'hunt', n: 1 }, { k: 'bounty', n: 1 }];
+		this.hunt.next = [...(this.orderKey ? [{ k: 'prison' }] : []), ...(vopSecret(this.env) ? [{ k: 'vop' }] : []), ...(this.sheetOn ? [{ k: 'sheet' }] : []), { k: 'hunt', n: 1 }, { k: 'bounty', n: 1 }];
 		this.ctx.waitUntil(this.ctx.storage.put('hunt', this.hunt).then(() => this.ctx.storage.setAlarm(Date.now())));
 	}
 	/**
@@ -1948,6 +1975,8 @@ export class Order extends DurableObject {
 		await this.ctx.storage.put('hunt', this.hunt);
 		if (job.k === 'prison') {
 			await this.readPrison();
+		} else if (job.k === 'vop') {
+			await this.vopRanks();
 		} else if (job.k === 'sheet') {
 			await this.readSheet();
 		} else if (job.k === 'bounty') {
@@ -1958,7 +1987,7 @@ export class Order extends DurableObject {
 		await this.ctx.storage.put('hunt', this.hunt);
 		const next = this.hunt.next[0];
 		if (next) {
-			const gap = typeof next === 'object' && (next.k === 'sheet' || next.k === 'prison') ? 1000 : Number(this.env.HUNT_GAP) || LIMITS.huntGap;
+			const gap = typeof next === 'object' && ['sheet', 'prison', 'vop'].includes(next.k) ? 1000 : Number(this.env.HUNT_GAP) || LIMITS.huntGap;
 			await this.ctx.storage.setAlarm(Date.now() + gap);
 		}
 	}
@@ -2021,6 +2050,7 @@ export class Order extends DurableObject {
 	}
 	/** The prison's board for the Order: kept in its own record (it can be long), read again only when it changed. */
 	async readPrison() {
+		this.vopReadAt = Date.now();
 		const board = await fetchOrderBoard(this.orderKey, (this.prison && this.prison.etag) || '', this.env.ORDER_BOARD_URL || undefined);
 		if (!board.ok) {
 			console.warn('prison board for the Order: did not read', (board.problems || []).slice(0, 5));
@@ -2033,6 +2063,89 @@ export class Order extends DurableObject {
 		}
 		await this.ctx.storage.put('prison', this.prison);
 		this.huntSend();
+	}
+	/**
+	 * The prison's site says its board changed (POST /vop; `keys` are its body's keys, logged only): the board is read
+	 * again soon, at most once per VOP_READ_GAP, without moving the scraped boards' reads closer together.
+	 */
+	async vopEvent(keys) {
+		console.log('vop event:', keys.join(', '));
+		if (!this.orderKey) {
+			return { ok: true, read: false };
+		}
+		if (!this.hunt.next.some((j) => j && j.k === 'prison')) {
+			this.hunt.next.unshift({ k: 'prison' });
+			await this.ctx.storage.put('hunt', this.hunt);
+			const at = Math.max(Date.now(), this.vopReadAt + VOP_READ_GAP);
+			const now = await this.ctx.storage.getAlarm();
+			if (now === null || now > at) {
+				await this.ctx.storage.setAlarm(at);
+			}
+		}
+		return { ok: true, read: true };
+	}
+	/**
+	 * What the prison is told of member n: their main place (branch, and their rank in it); the Founder and Monsignors
+	 * by that standing; with no branch, their Order rank and "None". Someone no longer in the Order: "Not a member".
+	 * @returns {{ r: string, b: string }}
+	 */
+	vopRankOf(n) {
+		const m = this.members[n];
+		if (!m) {
+			return { r: 'Not a member', b: 'None' };
+		}
+		const main = m.places && m.places[0];
+		const b = main ? this.branch(main.b) : null;
+		const r = this.isFounder(n) ? 'Founder' : m.mon ? 'Monsignor' : b ? this.rankName(main, m) : STRUCTURE.ranks[m.rank || 0] || STRUCTURE.ranks[0];
+		return { r, b: b ? b.name : 'None' };
+	}
+	/** Queues telling the prison about rank changes (a member was saved), unless it's queued already. */
+	async vopSoon() {
+		if (!vopSecret(this.env) || this.hunt.next.some((j) => j && j.k === 'vop')) {
+			return;
+		}
+		const idle = !this.hunt.next.length;
+		this.hunt.next.unshift({ k: 'vop' });
+		await this.ctx.storage.put('hunt', this.hunt);
+		if (idle) {
+			await this.ctx.storage.setAlarm(Date.now() + 2000);
+		}
+	}
+	/**
+	 * Tells the prison the ranks that changed since it was last told (VOP_PUSH_RUN at most; the rest go next). One it
+	 * refused (say the member hasn't linked their number there) is tried again after VOP_PUSH_RETRY, or once it changes.
+	 */
+	async vopRanks() {
+		const secret = vopSecret(this.env);
+		if (!secret) {
+			return;
+		}
+		const now = Date.now();
+		const nums = [...new Set([...Object.keys(this.members), ...Object.keys(this.vopPushed)].map(Number))].sort((a, b) => a - b);
+		const todo = nums.flatMap((n) => {
+			const want = this.vopRankOf(n);
+			const had = this.vopPushed[n];
+			if (!had ? !this.members[n] : had.r === want.r && had.b === want.b && (had.ok || now - had.at < VOP_PUSH_RETRY)) {
+				return [];
+			}
+			return [{ n, ...want }];
+		});
+		const url = typeof this.env.VOP_RANK_URL === 'string' && this.env.VOP_RANK_URL ? this.env.VOP_RANK_URL : VOP_RANK_URL;
+		let sent = 0;
+		for (const x of todo.slice(0, VOP_PUSH_RUN)) {
+			const got = await pushRank(url, secret, x.n, x.r, x.b);
+			if (got === 'stop') {
+				break;
+			}
+			this.vopPushed[x.n] = { r: x.r, b: x.b, ok: got === 'ok', at: now };
+			sent++;
+		}
+		if (sent) {
+			await this.ctx.storage.put('vopPushed', this.vopPushed);
+		}
+		if (sent === VOP_PUSH_RUN && todo.length > sent && !this.hunt.next.some((j) => j && j.k === 'vop')) {
+			this.hunt.next.push({ k: 'vop' });
+		}
 	}
 	/** The Order's sheet: kept in its own record, since it can be long. */
 	async readSheet() {

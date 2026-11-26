@@ -17,7 +17,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
  * invites are 'CODE<member>' in group 'g1', members in `inGroup` are in already, and `down` answers 500. It also
  * serves the hunt board's two pages from the fixtures (dev:test's HUNT_BOARD_URL), or junk while `board` is 'junk'.
  */
-const relay = { calls: [], inGroup: new Set(), down: false, board: 'fixtures', boardHits: [], orderHits: [] };
+const relay = { calls: [], inGroup: new Set(), down: false, board: 'fixtures', boardHits: [], orderHits: [], rankPushes: [] };
 /** The prison's board for the Order (dev:test's ORDER_BOARD_URL, key test-order-key). Made up. */
 const ORDER_BOARD = {
 	escaped: [
@@ -71,6 +71,11 @@ const relayServer = require('http').createServer((req, res) => {
 			res.writeHead(status, { 'content-type': 'application/json' });
 			res.end(JSON.stringify(x));
 		};
+		// The prison's update_vo_rank (dev:test's VOP_RANK_URL).
+		if (req.url.startsWith('/vo-rank')) {
+			relay.rankPushes.push({ secret: req.headers['x-vo-push-secret'], ...p });
+			return reply(200, { ok: true });
+		}
 		if (relay.down) return reply(500, {});
 		if (req.headers.authorization !== 'Bearer test-link-key') return reply(404, {});
 		if (req.url === '/link/invite')
@@ -764,6 +769,54 @@ async function joined(member, name) {
 		late.got.some((x) => x.why === 'slow down'),
 		'a flood is slowed down',
 	);
+
+	// The prison's site: claim events come in signed (POST /vop), members' ranks go out (update_vo_rank).
+	const SECRET = 'test-vop-push-secret-for-the-local-server';
+	const hmac = (body, key = SECRET) => `sha256=${require('crypto').createHmac('sha256', key).update(body).digest('hex')}`;
+	const vop = (body, sig) =>
+		fetch(`${BASE.replace(/^ws/, 'http')}/vop?o=${ORDER}`, { method: 'POST', headers: { 'content-type': 'application/json', ...(sig ? { 'X-VOP-Signature': sig } : {}) }, body });
+	const ev = JSON.stringify({ event: 'claim', barcode: 'VOP-000408' });
+	check((await vop(ev)).status === 401, 'an unsigned claim event is turned away');
+	check((await vop(ev, hmac(ev, 'another-secret-another-secret-another'))).status === 401, 'so is one signed with another secret');
+	check((await vop(`${ev} `, hmac(ev))).status === 401, 'and one changed after it was signed');
+	check((await vop('x'.repeat(20001), hmac('x'.repeat(20001)))).status === 413, 'a body over 20000 bytes is refused');
+	const hits0 = relay.orderHits.length;
+	const vr = await vop(ev, hmac(ev));
+	const vj = await vr.json().catch(() => ({}));
+	check(vr.status === 200 && vj.ok && vj.read, 'a signed claim event is taken', vj);
+	check((await vop(ev, hmac(ev).toUpperCase().replace('SHA256=', 'sha256='))).status === 200, 'the signature in capitals counts too');
+	for (let i = 0; i < 60 && relay.orderHits.length === hits0; i++) await wait(250);
+	check(relay.orderHits.length > hits0, 'and the prison board is read again within 10 seconds');
+	await wait(2000);
+	check(relay.orderHits.length - hits0 === 1, 'once for the events that came together', relay.orderHits.length - hits0);
+
+	const lastPush = (n) => relay.rankPushes.filter((x) => x.vo_member_number === n).pop();
+	for (let i = 0; i < 60 && !(lastPush(11) && lastPush(11).vo_rank === 'Monsignor' && lastPush(18)); i++) await wait(250);
+	check(relay.rankPushes.length > 0 && relay.rankPushes.every((x) => x.secret === SECRET), 'ranks go to the prison with the shared secret');
+	check(lastPush(18) && lastPush(18).vo_rank === 'Founder', 'Mag is the Founder there', lastPush(18));
+	check(lastPush(11) && lastPush(11).vo_rank === 'Monsignor', 'Ann, no longer the Founder, is a Monsignor', lastPush(11));
+	check(lastPush(16) && lastPush(16).vo_rank === 'Monsignor' && lastPush(16).vo_branch === 'None', 'Gus: a Monsignor with no branch', lastPush(16));
+	const beaRank = lastPush(12);
+	check(
+		beaRank && beaRank.vo_branch === 'Paladin' && ['Squire', 'Knight', 'Paladin', 'Crusader', 'Champion'].includes(beaRank.vo_rank),
+		'Bea: her main branch and her rank in it',
+		beaRank,
+	);
+	const pia = await a.req({ t: 'add', people: [{ member: 61, name: 'Pia' }], branch: 'maid', tier: 1 });
+	for (let i = 0; i < 40 && !lastPush(61); i++) await wait(250);
+	check(pia.codes && lastPush(61) && lastPush(61).vo_branch === 'Maid', 'one just brought in is told too, before she joins', [pia, lastPush(61)]);
+	check((await a.req({ t: 'kick', member: 61 })).t === 'ok', 'Ann takes Pia out again');
+	for (let i = 0; i < 40 && (lastPush(61) || {}).vo_rank !== 'Not a member'; i++) await wait(250);
+	check((lastPush(61) || {}).vo_rank === 'Not a member' && lastPush(61).vo_branch === 'None', 'and the prison is told she is not a member');
+	const twice = relay.rankPushes.some((x, i) => {
+		const before = relay.rankPushes.slice(0, i).filter((y) => y.vo_member_number === x.vo_member_number).pop();
+		return before && before.vo_rank === x.vo_rank && before.vo_branch === x.vo_branch;
+	});
+	check(!twice, 'only changes are sent');
+	const pushes = relay.rankPushes.length;
+	check((await a.req({ t: 'profile', bio: 'Watching the prison.' })).t === 'ok', 'Ann changes her bio');
+	await wait(3500);
+	check(relay.rankPushes.length === pushes, 'saving a member without a rank change sends nothing');
 
 	for (const x of [a, d, f, g, m, c2, late, fake, b2, forged]) {
 		try {
