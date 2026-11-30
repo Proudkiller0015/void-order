@@ -761,7 +761,8 @@ export class Order extends DurableObject {
 			...(m.armor ? { armor: 1 } : {}),
 			...(this.isAdmin(m.n) ? { admin: 1 } : {}),
 			// The Founder can be in the Order without the add-on (Mag: shown, never signs in): never shown as invited.
-			...(m.pub || this.isFounder(m.n) ? {} : { invited: 1 }),
+			// The same for members marked as not using the add-on.
+			...(m.pub || this.isFounder(m.n) ? {} : m.noAddon ? { noaddon: 1 } : { invited: 1 }),
 			...(m.n in on ? { on: 1, room: seesRoom ? on[m.n] : '' } : {}),
 		};
 	}
@@ -920,7 +921,7 @@ export class Order extends DurableObject {
 	 * A client message (JSON with `t`). Before sign-in only 'auth'. Anyone signed in: 'card', 'room', 'roll',
 	 * 'getroll', 'hunt', 'report' (and the app admin 'reports', 'clearreports': see reports.js). Guests: 'join', and
 	 * 'found' for the app admin. Members: 'orders', 'profile', 'ack', 'leave',
-	 * 'chat', 'carry', and with the powers for it 'place', 'unplace', 'monsignor', 'admin', 'kick', 'reset', 'add',
+	 * 'chat', 'carry', and with the powers for it 'place', 'unplace', 'monsignor', 'admin', 'kick', 'reset', 'add', 'noaddon',
 	 * 'about', 'award', 'unaward', 'issue', 'order', 'unorder', 'founder'. A request may carry a number `rid`, sent back with its 'ok' or 'error'.
 	 */
 	async webSocketMessage(ws, raw) {
@@ -1006,6 +1007,8 @@ export class Order extends DurableObject {
 					return await this.setSince(ws, me, p);
 				case 'add':
 					return await this.addMembers(ws, me, p);
+				case 'noaddon':
+					return await this.setNoAddon(ws, me, p);
 				case 'about':
 					return await this.setAbout(ws, me, p);
 				case 'order':
@@ -1089,6 +1092,7 @@ export class Order extends DurableObject {
 			const joining = !m.pub;
 			m.pub = pub;
 			delete m.reset;
+			delete m.noAddon;
 			await this.note(
 				member,
 				`${this.nameOf(member)} ${joining ? 'joined with their join code' : 'signed in with a new key (reset code)'}`,
@@ -1161,7 +1165,13 @@ export class Order extends DurableObject {
 			return this.no(ws, 'signed in with another key', p);
 		}
 		if (status === 'invited') {
-			return this.no(ws, 'you are already in the Order: enter the join code you were sent', p);
+			return this.no(
+				ws,
+				this.members[a.member].noAddon
+					? 'you are already in the Order: ask your branch leader or an admin for a join code'
+					: 'you are already in the Order: enter the join code you were sent',
+				p,
+			);
 		}
 		// The app admin's number is never joined into: she founds the Order, and if she ever lost her place she comes
 		// back through the operator's reset code (which re-admits her), never through a join anyone can send.
@@ -1472,6 +1482,37 @@ export class Order extends DurableObject {
 		this.ok(ws, p, { code: m.reset.code, hours });
 	}
 	/**
+	 * Marks a member who hasn't signed in as not using the add-on, or not: { member, on }. Marked, they are a full member
+	 * instead of an invited one, and the join code they had stops working. A new code still lets them sign in later.
+	 */
+	async setNoAddon(ws, me, p) {
+		const m = this.target(ws, p);
+		if (!m) {
+			return;
+		}
+		if (!this.mayReset(me, m.n)) {
+			return this.no(ws, 'they are not below you', p);
+		}
+		if (m.pub) {
+			return this.no(ws, 'they already use the add-on', p);
+		}
+		if (p.on === true) {
+			m.noAddon = true;
+			delete m.reset;
+		} else {
+			delete m.noAddon;
+		}
+		await this.putMember(m.n);
+		await this.note(
+			me,
+			m.noAddon
+				? `${this.nameOf(me)} marked ${this.nameOf(m.n)} as not using the add-on`
+				: `${this.nameOf(me)} set ${this.nameOf(m.n)} back to invited`,
+		);
+		this.ok(ws, p);
+		this.broadcast();
+	}
+	/**
 	 * When a member joined the Order, the date on their ID card: { member, at } (ms). The Founder and admins set anyone's
 	 * (an admin their own too, not another admin's); a leader those below them, like a reset code.
 	 */
@@ -1582,19 +1623,24 @@ export class Order extends DurableObject {
 			return this.no(ws, 'pick a real join day, not in the future', p);
 		}
 		const joined = since || Date.now();
+		// Members who don't use the add-on are full members at once: no join code, never shown as invited.
+		const noAddon = p.noAddon === true;
 		const codes = [];
 		for (const x of people) {
-			const code = newCode();
+			const code = noAddon ? '' : newCode();
 			this.members[x.n] = this.newMember(x.n, x.name, null, {
 				joined,
 				places: b ? [{ b: b.id, t, c }] : [],
 				mon: p.mon === true,
-				reset: { code, exp: Date.now() + LIMITS.joinDays * 864e5 },
+				...(noAddon ? { noAddon: true } : { reset: { code, exp: Date.now() + LIMITS.joinDays * 864e5 } }),
 			});
 			await this.putMember(x.n);
-			codes.push({ n: x.n, name: x.name, code });
+			if (code) {
+				codes.push({ n: x.n, name: x.name, code });
+			}
 		}
-		await this.note(me, `${this.nameOf(me)} brought in ${people.map((x) => this.nameOf(x.n)).join(', ')}`);
+		const who = people.map((x) => this.nameOf(x.n)).join(', ');
+		await this.note(me, `${this.nameOf(me)} brought in ${who}${noAddon ? ' (without the add-on)' : ''}`);
 		this.ok(ws, p, { codes, days: LIMITS.joinDays });
 		this.broadcast();
 	}

@@ -450,6 +450,46 @@ async function joined(member, name) {
 	const yanCode = await a.req({ t: 'reset', member: 32 });
 	check(yanCode.hours === 168, 'a new join code lasts 7 days');
 
+	// Members who don't use the add-on: full members at once, and they can still sign in later with a code.
+	const zoe = await b.req({ t: 'add', people: [{ member: 33, name: 'Zoe' }], branch: 'paladin', tier: 1, noAddon: true });
+	check(zoe.t === 'ok' && !zoe.codes.length, 'Bea brings in Zoe, who does not use the add-on: no join code');
+	check(
+		listed(a, 33).noaddon === 1 && !listed(a, 33).invited && placesOf(a, 33) === 'paladin1',
+		'Zoe is a placed member, not an invited one',
+	);
+	check(
+		(await b.req({ t: 'add', people: [{ member: 34, name: 'Max' }], branch: 'priest', tier: 1, noAddon: true })).why && !listed(a, 34),
+		'without the add-on or not, only below your own rank in a branch you lead',
+	);
+	check(/haven't joined/.test((await a.req({ t: 'admin', member: 33, on: true })).why), 'Zoe cannot be made an admin');
+	const zoePeer = await makePeer(33, 'Zoe');
+	const zoeNo = await connect(zoePeer);
+	check(
+		zoeNo.state.status === 'invited' && !zoeNo.state.me && /ask your branch leader/.test((await zoeNo.req({ t: 'join' })).why),
+		'someone signing in with Zoe’s number gets nothing without a code',
+	);
+	check((await b.req({ t: 'noaddon', member: 32, on: true })).why === 'they are not below you', 'Bea cannot mark Yan');
+	check((await a.req({ t: 'noaddon', member: 12, on: true })).why === 'they already use the add-on', 'nor can a signed-in member be marked');
+	check(
+		(await a.req({ t: 'noaddon', member: 32, on: true })).t === 'ok' && listed(a, 32).noaddon === 1 && !listed(a, 32).invited,
+		'Ann marks Yan, who was invited',
+	);
+	const yanOld = await connect(await makePeer(32, 'Yan'), { fields: { code: yanCode.code } });
+	check(yanOld.state.status === 'invited', 'the join code Yan had no longer works');
+	check(
+		(await a.req({ t: 'noaddon', member: 32, on: false })).t === 'ok' && listed(a, 32).invited === 1 && !listed(a, 32).noaddon,
+		'and back to invited',
+	);
+	const zoeCode = await b.req({ t: 'reset', member: 33 });
+	check(zoeCode.hours === 168 && listed(a, 33).noaddon === 1, 'a join code for Zoe changes nothing until it is used');
+	const zoeIn = await connect(zoePeer, { fields: { code: zoeCode.code } });
+	check(
+		zoeIn.state.status === 'member' && !listed(a, 33).noaddon && !listed(a, 33).invited && placesOf(a, 33) === 'paladin1',
+		'with it Zoe signs in and keeps the place',
+	);
+	check((await a.req({ t: 'kick', member: 33 })).t === 'ok', 'Zoe leaves the test');
+	for (const x of [zoeNo, yanOld, zoeIn]) x.close();
+
 	// The Founder's place goes to the Order's real founder; the app admin keeps every power.
 	const magIn = await a.req({ t: 'add', people: [{ member: 18, name: 'Mag' }] });
 	const m = await connect(await makePeer(18, 'Mag'), { fields: { code: magIn.codes[0].code } });

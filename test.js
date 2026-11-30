@@ -444,6 +444,34 @@ const openCardOf = async (page, name) => {
 		await wait(400);
 		await cat.req({ t: 'profile', form: 'f', bio: 'Blade and spell.' });
 		await dan.req({ t: 'profile', form: 'f' });
+		// Nia won't use the add-on: Ann brings her in as a full member, with no join code, and can change it on her sheet.
+		const nia = () => bea.state.members.find((m) => m.n === 70);
+		await click(page, '🛡 Admin');
+		await click(page, '‹ Back');
+		await click(page, 'Bring in');
+		await type(page, 'textarea', '70, Nia');
+		await tap(page, '.tile[data-branch="paladin"]');
+		await tap(page, '.chip[data-toggle="noaddon"]');
+		await shot(page, '04a-bring-in-no-addon');
+		await click(page, 'Bring them in');
+		await wait(600);
+		const niaText = await panelText(page);
+		check('Ann brings Nia in without the add-on', nia()?.noaddon === 1 && !nia().invited && nia().places[0]?.b === 'paladin', nia());
+		check('with no join code, and the panel says so', /Brought in: Nia/.test(niaText) && !/Join codes, valid/.test(niaText), niaText);
+		await openSheet(page, 'Nia');
+		const niaSheet = await panelText(page);
+		check('her sheet offers a join code but not admin', /don’t use the add-on/.test(niaSheet) && !/Admin: every power/.test(niaSheet), niaSheet);
+		await page.evaluate(() => document.querySelector('#void-panel .chip[data-toggle="noaddon"]')?.scrollIntoView({ block: 'center' }));
+		await shot(page, '04a-sheet-no-addon');
+		await tap(page, '.chip[data-toggle="noaddon"]');
+		await wait(500);
+		check('Ann sets her back to invited', nia()?.invited === 1 && !nia().noaddon, nia());
+		await tap(page, '.chip[data-toggle="noaddon"]');
+		await wait(500);
+		check('and to a full member again', nia()?.noaddon === 1 && !nia().invited, nia());
+		await bea.req({ t: 'kick', member: 70 });
+		await wait(400);
+		check('Nia leaves the test', !nia());
 		// Ann makes herself a Monsignor from her own sheet: the preview shows it before she saves.
 		await openSheet(page, 'Ann');
 		await tap(page, '.chip[data-toggle="monsignor"]');

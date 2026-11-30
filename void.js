@@ -4154,7 +4154,7 @@
 			make('h3', '', 'Hand the Founder’s place over'),
 			make('p', 'dim', 'There is one Founder. They can only leave after handing their place to someone else. You keep your branches.'),
 		);
-		const others = state.members.filter((/** @type {any} */ m) => m.n !== state.me.n && !m.invited);
+		const others = state.members.filter((/** @type {any} */ m) => m.n !== state.me.n && !m.invited && !m.noaddon);
 		if (!others.length) {
 			wrap.append(make('p', 'dim', 'There is nobody to hand it to yet.'));
 			return wrap;
@@ -4743,7 +4743,8 @@
 		}
 
 		// Roles: admin and a personal badge.
-		const mayAdmin = (me.n === founderN() || me.n === state.appAdmin) && m.n !== state.appAdmin && m.n !== founderN() && !m.invited;
+		const signedIn = !m.invited && !m.noaddon;
+		const mayAdmin = (me.n === founderN() || me.n === state.appAdmin) && m.n !== state.appAdmin && m.n !== founderN() && signedIn;
 		if (mayAdmin || topOver(me, m)) {
 			const sec = sheetSection(body, 'Roles');
 			const chips = make('div', 'chips');
@@ -4785,7 +4786,7 @@
 					button('Copy', () => navigator.clipboard?.writeText(reset.code)),
 				);
 				sec.append(
-					make('div', 'dim', `${m.invited ? 'Join' : 'Reset'} code, valid ${spellHours(reset.hours)}. They open /void and enter it.`),
+					make('div', 'dim', `${signedIn ? 'Reset' : 'Join'} code, valid ${spellHours(reset.hours)}. They open /void and enter it.`),
 					row,
 				);
 			} else {
@@ -4793,18 +4794,39 @@
 					make(
 						'div',
 						'dim',
-						m.invited ? 'They haven’t joined with their code yet.' : 'A reset code lets them sign in again on a new device.',
+						m.noaddon
+							? 'They don’t use the add-on. If they install it one day, a join code signs them in.'
+							: m.invited
+								? 'They haven’t joined with their code yet.'
+								: 'A reset code lets them sign in again on a new device.',
 					),
 				);
 			}
 			sec.append(
-				button(m.invited ? 'New join code' : 'Reset code', () =>
+				button(m.noaddon ? 'Join code' : m.invited ? 'New join code' : 'Reset code', () =>
 					act({ t: 'reset', member: m.n }, (r) => {
 						resetCodes.set(m.n, { code: r.code, hours: r.hours });
 						render(true);
 					}),
 				),
 			);
+			if (!signedIn) {
+				const chips = make('div', 'chips');
+				const tg = make('button', `chip toggle${m.noaddon ? ' on' : ''}`, 'Doesn’t use the add-on');
+				tg.dataset.toggle = 'noaddon';
+				tg.addEventListener('click', () =>
+					guard(
+						() =>
+							act({ t: 'noaddon', member: m.n, on: !m.noaddon }, () => {
+								resetCodes.delete(m.n);
+								render(true);
+							}),
+						panelSay,
+					),
+				);
+				chips.append(tg);
+				sec.append(chips);
+			}
 		}
 		if (topOver(me, m) || mayReset(me, m)) {
 			const sec = sheetSection(body, 'Join date');
@@ -5186,17 +5208,20 @@
 	}
 	/**
 	 * Bringing in members the Order had before the add-on: one per line, "member number, name", all at one place. Each
-	 * gets a join code to send them.
+	 * gets a join code to send them, unless they don't use the add-on: then they are full members at once.
 	 */
 	function drawBringIn() {
 		const me = state.me;
 		const top = isTop(me);
+		const plain = drafts['in:noaddon'] === '1';
 		const wrap = make('div', 'box form');
 		wrap.append(
 			make(
 				'p',
 				'dim',
-				'For members the Order had before the add-on, placed at once. Each gets a join code; send it to them by whisper or beep, and they enter it under /void.',
+				plain
+					? 'For members who don’t use the add-on, placed at once. They’re listed as full members right away, with no join code.'
+					: 'For members the Order had before the add-on, placed at once. Each gets a join code; send it to them by whisper or beep, and they enter it under /void.',
 			),
 		);
 		const list = field('in:list', '', 4000, 'textarea');
@@ -5252,6 +5277,15 @@
 			roles.append(tg);
 			wrap.append(roles);
 		}
+		const plainChip = make('button', `chip toggle${plain ? ' on' : ''}`, 'They don’t use the add-on');
+		plainChip.dataset.toggle = 'noaddon';
+		plainChip.addEventListener('click', () => {
+			drafts['in:noaddon'] = plain ? '0' : '1';
+			render(true);
+		});
+		const plainRow = make('div', 'chips');
+		plainRow.append(plainChip);
+		wrap.append(plainRow);
 		wrap.append(label('In the Order since (optional, the same for all of them)'), since);
 		const row = make('div', 'row save');
 		row.append(
@@ -5288,12 +5322,16 @@
 							people,
 							...(b ? { branch: b.id, tier: t, chapter: c } : {}),
 							mon: drafts['in:mon'] === '1',
+							...(plain ? { noAddon: true } : {}),
 							...(day ? { since: day } : {}),
 						},
 						(r) => {
-							broughtIn = { codes: r.codes, days: r.days };
+							broughtIn = r.codes.length ? { codes: r.codes, days: r.days } : null;
 							forget('in');
 							render(true);
+							if (!r.codes.length) {
+								panelSay(`Brought in: ${people.map((x) => x.name).join(', ')}.`);
+							}
 						},
 					);
 				},

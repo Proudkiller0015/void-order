@@ -129,7 +129,7 @@ Someone who loses their key (another browser before the account synced, a wiped 
 **reset code**: _Manage_ › their name › _Reset code_. They enter it under `/void`. It works once, for 48 hours.
 
 Members the Order had before the add-on are brought in from _Manage_ › _Bring in existing members_, already placed; each
-gets a join code, valid 7 days.
+gets a join code, valid 7 days. Members who don't use the add-on can be brought in without one: they're listed as full members.
 
 ## The server
 
